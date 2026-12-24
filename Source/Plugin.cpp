@@ -23,13 +23,34 @@ public:
         fileRate = reader->sampleRate;
         file = f;
         key = detectKey (original, fileRate);
-        target = key.root;
+        if (! hasProject) { target = key.root; targetMinor = key.minor; }
         render();
         return true;
     }
 
     // Camino más corto hasta la nota destino: entre -6 y +5 semitonos
-    int semitones() const { return (target - key.root + 18) % 12 - 6; }
+    // Si el modo es distinto, apunta a la relativa (mismas notas): La menor <-> Do mayor
+    int resultRoot() const
+    {
+        if (key.minor == targetMinor) return target;
+        return (target + (key.minor ? 9 : 3)) % 12;
+    }
+    int semitones() const { return (resultRoot() - key.root + 18) % 12 - 6; }
+
+    // "Escanear" el proyecto: detecta la tonalidad de un audio exportado de tu beat
+    bool scanProject (const juce::File& f)
+    {
+        juce::AudioFormatManager formats; formats.registerBasicFormats();
+        std::unique_ptr<juce::AudioFormatReader> reader (formats.createReaderFor (f));
+        if (reader == nullptr || reader->lengthInSamples < 4096) return false;
+        const int n = (int) juce::jmin ((juce::int64) reader->lengthInSamples, (juce::int64) (reader->sampleRate * 120.0));
+        juce::AudioBuffer<float> audio (2, n);
+        reader->read (&audio, 0, n, 0, true, true);
+        const auto k = detectKey (audio, reader->sampleRate);
+        target = k.root; targetMinor = k.minor; hasProject = true;
+        render();
+        return true;
+    }
 
     void render()
     {
@@ -56,7 +77,7 @@ public:
                        .getChildFile ("StrangeKey");
         out.createDirectory();
         auto wav = out.getNonexistentChildFile (file.getFileNameWithoutExtension() + "_"
-                       + notes[target].upToFirstOccurrenceOf (" ", false, false) + (key.minor ? "m" : ""), ".wav");
+                       + notes[resultRoot()].upToFirstOccurrenceOf (" ", false, false) + (key.minor ? "m" : ""), ".wav");
         std::unique_ptr<juce::FileOutputStream> stream (wav.createOutputStream());
         if (stream == nullptr) return {};
         std::unique_ptr<juce::AudioFormatWriter> writer (
@@ -98,6 +119,8 @@ public:
         xml.setAttribute ("root", key.root);
         xml.setAttribute ("minor", key.minor);
         xml.setAttribute ("target", target);
+        xml.setAttribute ("targetMinor", targetMinor);
+        xml.setAttribute ("hasProject", hasProject);
         copyXmlToBinary (xml, block);
     }
     void setStateInformation (const void* data, int size) override
@@ -105,10 +128,14 @@ public:
         if (auto xml = getXmlFromBinary (data, size))
         {
             const juce::File f (xml->getStringAttribute ("file"));
+            hasProject = xml->getBoolAttribute ("hasProject");
+            target = xml->getIntAttribute ("target");
+            targetMinor = xml->getBoolAttribute ("targetMinor");
             if (f.existsAsFile() && load (f))
             {
                 key = { xml->getIntAttribute ("root"), xml->getBoolAttribute ("minor") };
                 target = xml->getIntAttribute ("target");
+                targetMinor = xml->getBoolAttribute ("targetMinor");
                 render();
             }
         }
@@ -131,6 +158,7 @@ public:
     juce::File file;
     Key key;
     int target = 0;
+    bool targetMinor = false, hasProject = false;
     std::atomic<bool> playing { false };
 
 private:
@@ -148,9 +176,10 @@ public:
         {
             original.addItem (notes[i] + " mayor", i + 1);
             original.addItem (notes[i] + " menor", i + 13);
-            target.addItem (notes[i], i + 1);
+            target.addItem (notes[i] + " mayor", i + 1);
+            target.addItem (notes[i] + " menor", i + 13);
         }
-        for (auto* c : std::initializer_list<juce::Component*> { &original, &target, &play, &drag, &l1, &l2 })
+        for (auto* c : std::initializer_list<juce::Component*> { &original, &target, &play, &drag, &scan, &l1, &l2 })
             addAndMakeVisible (c);
 
         original.onChange = [this] {
@@ -158,11 +187,22 @@ public:
             proc.key = { id % 12, id >= 12 };
             proc.render(); repaint();
         };
-        target.onChange = [this] { proc.target = target.getSelectedId() - 1; proc.render(); repaint(); };
+        target.onChange = [this] {
+            const int id = target.getSelectedId() - 1;
+            proc.target = id % 12; proc.targetMinor = id >= 12; proc.hasProject = true;
+            proc.render(); repaint();
+        };
+        scan.onClick = [this] {
+            chooser = std::make_unique<juce::FileChooser> ("Elige un audio de tu proyecto", juce::File(), "*.wav;*.mp3;*.aif;*.flac;*.ogg");
+            chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+                [safe = juce::Component::SafePointer<Editor> (this)] (const juce::FileChooser& fc) {
+                    if (safe != nullptr && safe->proc.scanProject (fc.getResult())) safe->refresh();
+                });
+        };
         play.onClick = [this] { proc.playing = ! proc.playing; };
         drag.addMouseListener (this, false);
         refresh();
-        setSize (420, 300);
+        setSize (420, 350);
     }
 
     bool isInterestedInFileDrag (const juce::StringArray& f) override
@@ -206,23 +246,24 @@ public:
         l1.setBounds (20, 90, 180, 24);    original.setBounds (20, 116, 180, 30);
         l2.setBounds (220, 90, 180, 24);   target.setBounds (220, 116, 180, 30);
         play.setBounds (20, 210, 180, 44); drag.setBounds (220, 210, 180, 44);
+        scan.setBounds (20, 274, 380, 44);
     }
 
 private:
     void refresh()
     {
         if (proc.file.existsAsFile())
-        {
             original.setSelectedId (proc.key.root + (proc.key.minor ? 13 : 1), juce::dontSendNotification);
-            target.setSelectedId (proc.target + 1, juce::dontSendNotification);
-        }
+        if (proc.file.existsAsFile() || proc.hasProject)
+            target.setSelectedId (proc.target + (proc.targetMinor ? 13 : 1), juce::dontSendNotification);
         repaint();
     }
 
     Processor& proc;
     juce::ComboBox original, target;
-    juce::TextButton play { "Play / Stop" }, drag { "Arrastrar WAV" };
-    juce::Label l1 { {}, "Tonalidad detectada" }, l2 { {}, "Cambiar a" };
+    juce::TextButton play { "Play / Stop" }, drag { "Arrastrar WAV" }, scan { "Escanear proyecto (elegir audio)" };
+    std::unique_ptr<juce::FileChooser> chooser;
+    juce::Label l1 { {}, "Tonalidad detectada" }, l2 { {}, "Tonalidad del proyecto" };
     bool dragging = false;
 };
 
