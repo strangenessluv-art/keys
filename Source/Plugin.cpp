@@ -192,13 +192,7 @@ public:
             proc.target = id % 12; proc.targetMinor = id >= 12; proc.hasProject = true;
             proc.render(); repaint();
         };
-        scan.onClick = [this] {
-            chooser = std::make_unique<juce::FileChooser> ("Elige un audio de tu proyecto", juce::File(), "*.wav;*.mp3;*.aif;*.flac;*.ogg");
-            chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
-                [safe = juce::Component::SafePointer<Editor> (this)] (const juce::FileChooser& fc) {
-                    if (safe != nullptr && safe->proc.scanProject (fc.getResult())) safe->refresh();
-                });
-        };
+        scan.onClick = [this] { chooseProject(); };
         play.onClick = [this] { proc.playing = ! proc.playing; };
         drag.addMouseListener (this, false);
         refresh();
@@ -250,6 +244,19 @@ public:
     }
 
 private:
+    // Función aparte: MSVC confunde "this" dentro de lambdas anidadas en el constructor
+    void chooseProject()
+    {
+        chooser = std::make_unique<juce::FileChooser> ("Elige un audio de tu proyecto", juce::File(), "*.wav;*.mp3;*.aif;*.flac;*.ogg");
+        juce::Component::SafePointer<Editor> safe (this);
+        chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+            [safe] (const juce::FileChooser& fc)
+            {
+                if (safe != nullptr && safe->proc.scanProject (fc.getResult()))
+                    safe->refresh();
+            });
+    }
+
     void refresh()
     {
         if (proc.file.existsAsFile())
